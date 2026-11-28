@@ -59,7 +59,7 @@ function runFfmpeg(input, output, o) {
   overlay(o.cta, 56, "h*0.78", 0.6);
   overlay(o.ctaSub, 38, "h*0.78+82", 0.45);
 
-  const seconds = Math.max(1, Math.min(60, Number(o.duration) || 10));
+  const seconds = Math.max(1, Math.min(300, Number(o.duration) || 10));
 
   const args = [
     "-y",
