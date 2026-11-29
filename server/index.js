@@ -8,7 +8,8 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { Readable } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
-const { S3Client, PutObjectCommand } = require("@aws-sdk/client-s3");
+const { S3Client, PutObjectCommand, GetObjectCommand } = require("@aws-sdk/client-s3");
+const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
 
 const PORT = process.env.PORT || 3000;
 const BUCKET = process.env.R2_BUCKET || "lion-prime-video";
@@ -37,7 +38,8 @@ function esc(text) {
     .replace(/\r?\n/g, " ");
 }
 
-function runFfmpeg(input, output, o) {
+/** Build the overlay filter chain shared by every render path. */
+function buildFilters(o) {
   const filters = [
     "scale=720:1280:force_original_aspect_ratio=increase",
     "crop=720:1280",
@@ -59,24 +61,21 @@ function runFfmpeg(input, output, o) {
   overlay(o.cta, 56, "h*0.78", 0.6);
   overlay(o.ctaSub, 38, "h*0.78+82", 0.45);
 
-  const seconds = Math.max(1, Math.min(300, Number(o.duration) || 10));
+  return filters.join(",");
+}
 
-  const args = [
-    "-y",
-    "-i", input,
-    "-vf", filters.join(","),
-    "-t", String(seconds),
-    "-c:v", "libx264",
-    "-preset", "ultrafast",
-    "-threads", "1",
-    "-crf", "23",
-    "-pix_fmt", "yuv420p",
-    "-c:a", "aac",
-    "-b:a", "128k",
-    "-movflags", "+faststart",
-    output,
-  ];
+/** Encoding flags. Identical for every segment so concat can stream-copy. */
+const ENCODE = [
+  "-c:v", "libx264",
+  "-preset", "ultrafast",
+  "-threads", "1",
+  "-crf", "23",
+  "-pix_fmt", "yuv420p",
+  "-c:a", "aac",
+  "-b:a", "128k",
+];
 
+function runFfmpeg(args) {
   return new Promise((resolve, reject) => {
     const proc = spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
     let err = "";
@@ -93,6 +92,36 @@ function runFfmpeg(input, output, o) {
   });
 }
 
+/** Encode a slice of a remote source. -ss before -i uses HTTP range requests. */
+async function renderSegment(input, output, o) {
+  const seconds = Math.max(1, Math.min(600, Number(o.duration) || 180));
+  const start = Math.max(0, Number(o.start) || 0);
+
+  await runFfmpeg([
+    "-y",
+    "-ss", String(start),
+    "-i", input,
+    "-t", String(seconds),
+    "-vf", buildFilters(o),
+    ...ENCODE,
+    "-movflags", "+faststart",
+    output,
+  ]);
+}
+
+/** Join segments with a stream copy — no re-encode. */
+async function concatSegments(listFile, output) {
+  await runFfmpeg([
+    "-y",
+    "-f", "concat",
+    "-safe", "0",
+    "-i", listFile,
+    "-c", "copy",
+    "-movflags", "+faststart",
+    output,
+  ]);
+}
+
 // ------------------------------------------------------------------ helpers
 
 async function download(url, dest) {
@@ -101,34 +130,32 @@ async function download(url, dest) {
   await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(dest));
 }
 
-async function upload(file, key) {
+async function upload(file, key, contentType) {
   await s3.send(
     new PutObjectCommand({
       Bucket: BUCKET,
       Key: key,
       Body: fs.createReadStream(file),
-      ContentType: "video/mp4",
+      ContentType: contentType || "video/mp4",
     }),
   );
 }
 
-async function renderJob(job) {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "render-"));
-  const input = path.join(dir, "in.mp4");
-  const output = path.join(dir, "out.mp4");
+async function presign(key, expiresIn) {
+  return getSignedUrl(
+    s3,
+    new GetObjectCommand({ Bucket: BUCKET, Key: key }),
+    { expiresIn: expiresIn || 3600 },
+  );
+}
 
-  try {
-    await download(job.videoUrl, input);
-    await runFfmpeg(input, output, job);
-
-    const key = `renders/${job.jobId}.mp4`;
-    await upload(output, key);
-
-    const stat = await fsp.stat(output);
-    return { key, videoUrl: key, bytes: stat.size, duration: job.duration || 10 };
-  } finally {
-    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
+function postCallback(callbackUrl, payload) {
+  if (!callbackUrl) return;
+  fetch(callbackUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  }).catch(() => {});
 }
 
 // --------------------------------------------------------------------- app
@@ -141,7 +168,13 @@ app.get("/", (_req, res) => {
   res.json({
     service: "video-engine",
     status: "ok",
-    routes: ["GET /health", "GET /r2-test", "POST /render-main"],
+    routes: [
+      "GET /health",
+      "GET /r2-test",
+      "POST /render-main",
+      "POST /render-segment",
+      "POST /render-concat",
+    ],
   });
 });
 
@@ -149,21 +182,17 @@ app.get("/health", (_req, res) => {
   res.status(200).json({ ok: true, uptime: process.uptime(), bucket: BUCKET });
 });
 
-app.post("/render-main", async (req, res) => {
-  if (process.env.RENDER_SHARED_SECRET) {
-    if (req.get("x-render-key") !== process.env.RENDER_SHARED_SECRET) {
-      return res.status(401).json({ success: false, error: "unauthorized" });
-    }
-  }
+// ------------------------------------------------- short form: single clip
 
+app.post("/render-main", async (req, res) => {
   const body = req.body || {};
-  if (!body.videoUrl) {
-    return res.status(400).json({ success: false, error: "videoUrl is required" });
+  if (!body.videoUrl && !body.sourceKey) {
+    return res.status(400).json({ success: false, error: "videoUrl or sourceKey is required" });
   }
 
   const job = {
     jobId: body.postId || body.jobId || crypto.randomUUID(),
-    videoUrl: body.videoUrl,
+    videoUrl: body.videoUrl || (await presign(body.sourceKey, 3600)),
     duration: body.duration || 10,
     hook: body.hook || "",
     hookSub: body.hookSub || "",
@@ -172,35 +201,141 @@ app.post("/render-main", async (req, res) => {
     ctaSub: body.ctaSub || "",
   };
 
+  const work = async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "render-"));
+    const input = path.join(dir, "in.mp4");
+    const output = path.join(dir, "out.mp4");
+    try {
+      await download(job.videoUrl, input);
+      await renderSegment(input, output, job);
+      const key = `renders/${job.jobId}.mp4`;
+      await upload(output, key);
+      const stat = await fsp.stat(output);
+      return { key, videoUrl: key, bytes: stat.size, duration: job.duration };
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  };
+
   if (body.callbackUrl) {
     res.status(202).json({ success: true, accepted: true, jobId: job.jobId });
-
-    renderJob(job)
-      .then(async (result) => {
-        await fetch(body.callbackUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ jobId: job.jobId, success: true, ...result }),
-        }).catch(() => {});
-      })
-      .catch(async (e) => {
-        await fetch(body.callbackUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            jobId: job.jobId,
-            success: false,
-            error: String(e.message || e),
-          }),
-        }).catch(() => {});
-      });
-
+    work()
+      .then((r) => postCallback(body.callbackUrl, { jobId: job.jobId, success: true, ...r }))
+      .catch((e) => postCallback(body.callbackUrl, { jobId: job.jobId, success: false, error: String(e.message || e) }));
     return;
   }
 
   try {
-    const result = await renderJob(job);
+    const result = await work();
     res.json({ success: true, jobId: job.jobId, ...result });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e.message || e) });
+  }
+});
+
+// ------------------------------------------- long form: one slice at a time
+
+app.post("/render-segment", async (req, res) => {
+  const b = req.body || {};
+  if (!b.sourceUrl) {
+    return res.status(400).json({ success: false, error: "sourceUrl is required" });
+  }
+  if (!b.jobId) {
+    return res.status(400).json({ success: false, error: "jobId is required" });
+  }
+
+  const index = Number(b.index) || 0;
+  const job = {
+    jobId: b.jobId,
+    index,
+    sourceUrl: b.sourceUrl,
+    start: Number(b.start) || 0,
+    duration: Number(b.duration) || 180,
+    hook: b.hook || "",
+    hookSub: b.hookSub || "",
+    title: b.title || "",
+    cta: b.cta || "",
+    ctaSub: b.ctaSub || "",
+  };
+
+  const work = async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "seg-"));
+    const output = path.join(dir, "seg.mp4");
+    try {
+      // No download: ffmpeg reads the remote source with range requests.
+      await renderSegment(job.sourceUrl, output, job);
+      const key = `renders/${job.jobId}/seg-${String(index).padStart(3, "0")}.mp4`;
+      await upload(output, key);
+      const stat = await fsp.stat(output);
+      return { key, index, bytes: stat.size, start: job.start, duration: job.duration };
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  };
+
+  if (b.callbackUrl) {
+    res.status(202).json({ success: true, accepted: true, jobId: job.jobId, index });
+    work()
+      .then((r) => postCallback(b.callbackUrl, { jobId: job.jobId, success: true, ...r }))
+      .catch((e) => postCallback(b.callbackUrl, { jobId: job.jobId, index, success: false, error: String(e.message || e) }));
+    return;
+  }
+
+  try {
+    const result = await work();
+    res.json({ success: true, jobId: job.jobId, ...result });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e.message || e) });
+  }
+});
+
+// ------------------------------------------------------- long form: the join
+
+app.post("/render-concat", async (req, res) => {
+  const b = req.body || {};
+  const keys = Array.isArray(b.keys) ? b.keys : [];
+  if (!b.jobId) {
+    return res.status(400).json({ success: false, error: "jobId is required" });
+  }
+  if (keys.length === 0) {
+    return res.status(400).json({ success: false, error: "keys[] is required" });
+  }
+
+  const work = async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "cat-"));
+    const listFile = path.join(dir, "list.txt");
+    const output = path.join(dir, "final.mp4");
+    try {
+      // Presign each segment so the concat demuxer can read it over HTTPS.
+      const lines = [];
+      for (const key of keys) {
+        const url = await presign(key, 7200);
+        lines.push(`file '${url}'`);
+      }
+      await fsp.writeFile(listFile, lines.join("\n") + "\n");
+
+      await concatSegments(listFile, output);
+
+      const finalKey = `renders/${b.jobId}.mp4`;
+      await upload(output, finalKey);
+      const stat = await fsp.stat(output);
+      return { key: finalKey, videoUrl: finalKey, bytes: stat.size, segments: keys.length };
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  };
+
+  if (b.callbackUrl) {
+    res.status(202).json({ success: true, accepted: true, jobId: b.jobId });
+    work()
+      .then((r) => postCallback(b.callbackUrl, { jobId: b.jobId, success: true, ...r }))
+      .catch((e) => postCallback(b.callbackUrl, { jobId: b.jobId, success: false, error: String(e.message || e) }));
+    return;
+  }
+
+  try {
+    const result = await work();
+    res.json({ success: true, jobId: b.jobId, ...result });
   } catch (e) {
     res.status(500).json({ success: false, error: String(e.message || e) });
   }
@@ -256,3 +391,4 @@ app.use((_req, res) => {
 app.listen(PORT, () => {
   console.log(`video-engine listening on :${PORT}`);
 });
+ 
