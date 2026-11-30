@@ -1,21 +1,9 @@
-services:
-    - type: web
-    name: video-engine
-    runtime: docker
-    plan: free
-    dockerfilePath: ./Dockerfile
-    healthCheckPath: /health
-    envVars:
-            - key: PORT
-        value: 3000
-            - key: NODE_ENV
-        value: production
-            - key: R2_ACCOUNT_ID
-        sync: false
-            - key: R2_ACCESS_KEY_ID
-        sync: false
-            - key: R2_SECRET_ACCESS_KEY
-        sync: false
-            - key: R2_BUCKET
-        value: lion-prime-video 
-    autoDeploy: true
+steps:
+    - name: 'gcr.io/cloud-builders/docker'
+    args: ['build', '-t', 'gcr.io/$PROJECT_ID/video-engine', '.']
+
+images:
+    - 'gcr.io/$PROJECT_ID/video-engine'
+
+options:
+  machineType: 'E2_HIGHCPU_8'
