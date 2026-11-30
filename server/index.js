@@ -22,8 +22,6 @@ const OUTPUT_DIR = path.join(__dirname, "..", "public", "videos");
 if (!fs.existsSync(OUTPUT_DIR)) fs.mkdirSync(OUTPUT_DIR, { recursive: true });
 app.use("/videos", express.static(OUTPUT_DIR));
 
-// ---------------------------------------------------------------- R2 client
-
 const s3 = new S3Client({
   region: "auto",
   endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
@@ -50,8 +48,6 @@ async function uploadToR2(file, key, contentType) {
   );
 }
 
-// ------------------------------------------------------------------- ffmpeg
-
 function runFfmpeg(args) {
   return new Promise((resolve, reject) => {
     const proc = spawn(ffmpegPath, args, { stdio: ["ignore", "ignore", "pipe"] });
@@ -67,7 +63,6 @@ function runFfmpeg(args) {
   });
 }
 
-/** Mux an audio track onto a silent video. Stream-copies video, encodes audio. */
 async function muxAudio(videoPath, audioPath, outPath) {
   await runFfmpeg([
     "-y",
@@ -98,8 +93,6 @@ function postCallback(callbackUrl, payload) {
   }).catch(() => {});
 }
 
-// --------------------------------------------------------------------- jobs
-
 const jobs = {};
 const JOB_TTL_MS = 60 * 60 * 1000;
 
@@ -109,8 +102,6 @@ function pruneJobs() {
     if (jobs[id].startedAt && jobs[id].startedAt < cutoff) delete jobs[id];
   }
 }
-
-// ------------------------------------------------------------------- bundle
 
 let bundleLocation = null;
 async function getBundle() {
@@ -122,8 +113,6 @@ async function getBundle() {
   }
   return bundleLocation;
 }
-
-// ------------------------------------------------------- the sequential job
 
 async function doRenderMain(jobId, body) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "render-"));
@@ -141,7 +130,6 @@ async function doRenderMain(jobId, body) {
 
     const serveUrl = await getBundle();
 
-    // Stage 1 — Remotion renders the composition (silent)
     const probe = await selectComposition({
       serveUrl,
       id: "MainVideo",
@@ -163,7 +151,6 @@ async function doRenderMain(jobId, body) {
       chromiumOptions: { gl: "swangle" },
     });
 
-    // Stage 2 — ffmpeg muxes the voiceover (sequential, after Remotion exits)
     let finalPath = silentPath;
     if (audioSource) {
       const audioPath = path.join(dir, "voice.mp3");
@@ -172,7 +159,6 @@ async function doRenderMain(jobId, body) {
       await muxAudio(silentPath, audioPath, finalPath);
     }
 
-    // Stage 3 — upload to R2
     const key = `renders/${jobId}.mp4`;
     await uploadToR2(finalPath, key);
     const stat = await fsp.stat(finalPath);
@@ -203,8 +189,6 @@ async function doRenderMain(jobId, body) {
   }
 }
 
-// -------------------------------------------------------------------- routes
-
 app.post("/render-main", (req, res) => {
   pruneJobs();
   const jobId = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -223,7 +207,8 @@ app.get("/composition", async (_req, res) => {
   try {
     const serveUrl = await getBundle();
     const c = await selectComposition({
-      serveUrl, id: "MainVideo",
+      serveUrl,
+      id: "MainVideo",
       inputProps: { hook: "", hookSub: "", title: "", cta: "", ctaSub: "", videoUrl: "", durationInFrames: 90 },
     });
     res.json({ ok: true, id: c.id, width: c.width, height: c.height, fps: c.fps });
@@ -237,12 +222,3 @@ app.get("/health", (_req, res) =>
 );
 
 app.listen(PORT, () => console.log(`Video engine running on port ${PORT}`));
-
-Before you deploy
-Check /composition after it's live. It returns the width, height and fps from remotion/index.ts. If that says 1080×1920, expect memory pressure on 512 MB — you'd want to drop it to 720×1280 there. If it already says 720×1280, you're fine.
-
-The -shortest flag on the mux means if your voiceover is shorter than the video, the video gets cut to match. If you'd rather keep the full video and pad the audio, tell me and I'll change it.
-
-Support
-Type @ to tag a resource or ? for shortcuts
-
