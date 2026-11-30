@@ -16,9 +16,10 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
 
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 8080;
 const BUCKET = process.env.R2_BUCKET || "lion-prime-video";
-const OUTPUT_DIR = path.join(__dirname, "..", "public", "videos");
+// Google Cloud Run: only /tmp is writable, so use tmpdir
+const OUTPUT_DIR = path.join(os.tmpdir(), "videos");
 if (!fs.existsSync(OUTPUT_DIR)) fs.mkdirSync(OUTPUT_DIR, { recursive: true });
 app.use("/videos", express.static(OUTPUT_DIR));
 
@@ -221,4 +222,4 @@ app.get("/health", (_req, res) =>
   res.json({ ok: true, uptime: process.uptime(), bucket: BUCKET, ffmpeg: Boolean(ffmpegPath) }),
 );
 
-app.listen(PORT, () => console.log(`Video engine running on port ${PORT}`));
+app.listen(PORT, "0.0.0.0", () => console.log(`Video engine running on port ${PORT}`));
